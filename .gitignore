@@ -1,0 +1,27 @@
+# Secrets
+.env
+*.pem
+*.key
+*.crt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.egg-info/
+
+# Node
+node_modules/
+dashboard/dist/
+
+# Rust
+edge/gateway/target/
+
+# Docker volumes
+data/
+
+# IDE
+.vscode/
+.idea/
+*.swp

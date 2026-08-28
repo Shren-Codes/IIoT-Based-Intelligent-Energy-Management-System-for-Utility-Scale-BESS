@@ -1,0 +1,364 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────
+# BESS EMS – Production Docker Compose
+# ─────────────────────────────────────────────────────────────
+
+x-common-env: &common-env
+  DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}"
+  REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+  JWT_SECRET: "${JWT_SECRET}"
+  JWT_ALGORITHM: "HS256"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "30"
+  REFRESH_TOKEN_EXPIRE_DAYS: "7"
+  ENVIRONMENT: "${ENVIRONMENT:-production}"
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks:
+    - ems-internal
+
+services:
+
+  # ── Infrastructure ─────────────────────────────────────────
+
+  timescaledb:
+    <<: *service-defaults
+    image: timescale/timescaledb:2.13.0-pg14
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB}"
+    ports:
+      - "5432:5432"
+    volumes:
+      - timescaledb_data:/var/lib/postgresql/data
+      - ./infra/db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    <<: *service-defaults
+    image: redis:7.2-alpine
+    command: redis-server --requirepass ${REDIS_PASSWORD} --save 60 1 --loglevel warning
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mosquitto:
+    <<: *service-defaults
+    image: eclipse-mosquitto:2.0
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./infra/mqtt:/mosquitto/config
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_log:/mosquitto/log
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -i healthcheck -W 3"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  prometheus:
+    <<: *service-defaults
+    image: prom/prometheus:v2.48.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  grafana:
+    <<: *service-defaults
+    image: grafana/grafana:10.2.0
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD}"
+      GF_INSTALL_PLUGINS: "grafana-clock-panel"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health | grep -q 'ok'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  nginx:
+    <<: *service-defaults
+    image: nginx:1.25-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/conf.d:/etc/nginx/conf.d:ro
+    depends_on:
+      svc-auth:
+        condition: service_healthy
+      svc-identity:
+        condition: service_healthy
+      svc-asset-management:
+        condition: service_healthy
+      frontend-dashboard:
+        condition: service_healthy
+      svc-telemetry:
+        condition: service_healthy
+      svc-digital-twin:
+        condition: service_healthy
+      svc-ems-core:
+        condition: service_healthy
+      svc-predictive-maintenance:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis-exporter:
+    <<: *service-defaults
+    image: oliver006/redis_exporter:v1.55.0
+    command:
+      - '--redis.addr=redis://redis:6379'
+      - '--redis.password=${REDIS_PASSWORD}'
+    ports:
+      - "9121:9121"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  nginx-exporter:
+    <<: *service-defaults
+    image: nginx/nginx-prometheus-exporter:1.0.0
+    command:
+      - '-nginx.scrape-uri=http://nginx:80/health'
+    ports:
+      - "9113:9113"
+    depends_on:
+      - nginx
+
+  postgres-exporter:
+    <<: *service-defaults
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}?sslmode=disable"
+    ports:
+      - "9187:9187"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
+  # ── Migration Job ──────────────────────────────────────────
+
+  db-migrations:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: infra/db/Dockerfile.migrations
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: "no"
+
+  # ── Microservices ──────────────────────────────────────────
+
+  svc-auth:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-auth/Dockerfile
+    environment:
+      <<: *common-env
+    ports:
+      - "8001:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db-migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-identity:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-identity/Dockerfile
+    environment:
+      <<: *common-env
+    ports:
+      - "8002:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      db-migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-asset-management:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-asset-management/Dockerfile
+    environment:
+      <<: *common-env
+    ports:
+      - "8003:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      db-migrations:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-telemetry:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-telemetry/Dockerfile
+    environment:
+      <<: *common-env
+      MQTT_BROKER_HOST: "mosquitto"
+      MQTT_BROKER_PORT: "1883"
+    ports:
+      - "8004:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-digital-twin:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-digital-twin/Dockerfile
+    environment:
+      <<: *common-env
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/1"
+    ports:
+      - "8005:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-ems-core:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-ems-core/Dockerfile
+    environment:
+      <<: *common-env
+      EMS_POLL_INTERVAL_SECONDS: "5"
+    ports:
+      - "8006:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  svc-predictive-maintenance:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: cloud/services/svc-predictive-maintenance/Dockerfile
+    environment:
+      <<: *common-env
+      MODEL_PATH: "/app/models"
+    ports:
+      - "8007:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── Frontend ────────────────────────────────────────────────
+
+  frontend-dashboard:
+    <<: *service-defaults
+    build:
+      context: dashboard
+      dockerfile: Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      - svc-auth
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+# ─────────────────────────────────────────────────────────────
+volumes:
+  timescaledb_data:
+  redis_data:
+  mosquitto_data:
+  mosquitto_log:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  ems-internal:
+    driver: bridge

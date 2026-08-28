@@ -1,0 +1,14 @@
+.git
+.env
+node_modules
+dashboard/node_modules
+dashboard/dist
+edge/gateway/target
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/tests/__pycache__
+.vscode
+.idea
+*.md
+data/

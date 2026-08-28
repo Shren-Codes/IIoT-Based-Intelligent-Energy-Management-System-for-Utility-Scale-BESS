@@ -1,0 +1,15 @@
+version: '3.8'
+services:
+  svc-ems-core:
+    build:
+      context: ./cloud/services/svc-ems-core
+    environment:
+      - ENVIRONMENT=production
+    ports:
+      - "8001:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: gunicorn src.presentation.api.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000

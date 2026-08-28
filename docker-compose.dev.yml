@@ -1,0 +1,20 @@
+version: '3.8'
+services:
+  svc-ems-core:
+    build:
+      context: ./cloud/services/svc-ems-core
+    volumes:
+      - ./cloud/services/svc-ems-core:/app
+      - ./shared:/shared
+    environment:
+      - ENVIRONMENT=development
+    ports:
+      - "8001:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    command: poetry run uvicorn src.presentation.api.main:app --host 0.0.0.0 --port 8000 --reload

@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'fastapi_services'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: 
+        - 'svc-auth:8000'
+        - 'svc-identity:8000'
+        - 'svc-asset-management:8000'
+        - 'svc-telemetry:8000'
+        - 'svc-ems-core:8000'
